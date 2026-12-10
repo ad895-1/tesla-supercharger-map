@@ -2,7 +2,7 @@
 <html>
 <head>
 <meta charset="utf-8">
-<title>Tesla Supercharger Reachability Map</title>
+<title>Tesla Supercharger Reachability + Trip Planner</title>
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <style>
@@ -11,12 +11,13 @@ body { margin:0; font-family: system-ui, Arial, sans-serif; }
 #controls {
   position: absolute; top: 12px; right: 12px; z-index: 1000;
   background: white; padding: 12px 16px; border-radius: 8px;
-  box-shadow: 0 2px 12px rgba(0,0,0,0.25); font-size: 14px; max-width: 320px;
+  box-shadow: 0 2px 12px rgba(0,0,0,0.25); font-size: 13px; max-width: 360px; max-height: 92vh; overflow-y: auto;
 }
-#controls select { width: 100%; margin: 4px 0 10px 0; padding: 6px; }
-#rangeInfo, #chargeTime { font-weight: bold; margin-top: 6px; line-height: 1.4; }
-.legend { margin-top: 12px; font-size: 12px; color: #333; }
-.toggle { margin: 8px 0; }
+#controls select, #controls input { width: 100%; margin: 4px 0 8px 0; padding: 5px; box-sizing: border-box; }
+#rangeInfo, #tripInfo { font-weight: bold; margin-top: 6px; line-height: 1.45; }
+.legend { margin-top: 10px; font-size: 11px; color: #333; }
+.toggle { margin: 6px 0; }
+button { width: 100%; padding: 7px; margin: 3px 0; cursor: pointer; }
 </style>
 </head>
 <body>
@@ -24,7 +25,7 @@ body { margin:0; font-family: system-ui, Arial, sans-serif; }
 <div id="controls">
   <label><b>Tesla Model</b></label>
   <select id="modelSelect">
-    <option value="y_lr" data-range="270">Model Y Long Range (~270 mi real-world)</option>
+    <option value="y_lr" data-range="270">Model Y Long Range (~270 mi)</option>
     <option value="y_perf" data-range="250">Model Y Performance (~250 mi)</option>
     <option value="3_lr" data-range="290">Model 3 Long Range (~290 mi)</option>
     <option value="3_perf" data-range="265">Model 3 Performance (~265 mi)</option>
@@ -33,7 +34,7 @@ body { margin:0; font-family: system-ui, Arial, sans-serif; }
     <option value="cybertruck" data-range="280">Cybertruck AWD (~280 mi)</option>
   </select>
 
-  <label><b>Charge Percentage</b></label>
+  <label><b>Charge Percentage (for shading)</b></label>
   <select id="chargeSelect">
     <option value="100">100%</option>
     <option value="90">90%</option>
@@ -50,13 +51,26 @@ body { margin:0; font-family: system-ui, Arial, sans-serif; }
     <label><input type="checkbox" id="showCircles" checked> Show green coverage circles</label>
   </div>
 
+  <hr>
+  <b>Trip Planner</b><br>
+  <small>Click buttons then map to set Start (blue) and End (orange).</small>
+  <button id="setStartBtn">Set Start (next click)</button>
+  <button id="setEndBtn">Set End (next click)</button>
+  <button id="clearTrip">Clear Trip</button>
+
+  <label>Start Battery %</label>
+  <input type="number" id="startBattery" value="80" min="10" max="100">
+
+  <button id="calcTrip">Calculate Route + Charging</button>
+
   <div id="rangeInfo">Usable range: ...</div>
-  <div id="chargeTime">Estimated Supercharger time (10% → selected %): ...</div>
+  <div id="tripInfo">Trip: set start and end points</div>
 
   <div class="legend">
-    <span style="color:#d32f2f">■</span> Solid red = outside all Supercharger range circles<br>
-    <span style="color:#4caf50">○</span> Green circles = reachable (toggleable)<br>
-    <span style="color:#1a73e8">●</span> Superchargers
+    <span style="color:#d32f2f">■</span> Solid red = outside Supercharger range<br>
+    <span style="color:#4caf50">○</span> Green = reachable (toggleable)<br>
+    <span style="color:#1a73e8">●</span> Superchargers<br>
+    Orange line = full route via charging stops. Yellow = charging stops.
   </div>
 </div>
 
@@ -76,7 +90,6 @@ L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
   attribution: '© OpenStreetMap'
 }).addTo(map);
 
-// Canvas overlay for solid red unreachable region
 const CanvasOverlay = L.Layer.extend({
   onAdd: function(map) {
     this._canvas = L.DomUtil.create('canvas', 'leaflet-zoom-animated');
@@ -104,59 +117,56 @@ const CanvasOverlay = L.Layer.extend({
     const ctx = this._ctx;
     const size = this._map.getSize();
     ctx.clearRect(0, 0, size.x, size.y);
-
     const usable = window.currentUsable || 200;
-    const showRed = true;
-
-    if (showRed) {
-      // Fill entire view with red
-      ctx.fillStyle = 'rgba(211, 47, 47, 0.45)';
-      ctx.fillRect(0, 0, size.x, size.y);
-
-      // Punch out reachable circles
-      ctx.globalCompositeOperation = 'destination-out';
-      ctx.fillStyle = 'rgba(0,0,0,1)';
-      superchargers.forEach(sc => {
-        const point = this._map.latLngToContainerPoint([sc.lat, sc.lon]);
-        const radiusMeters = usable * 1609.34;
-        // Approximate pixel radius at this latitude
-        const lat = sc.lat * Math.PI / 180;
-        const metersPerPixel = 156543.03392 * Math.cos(lat) / Math.pow(2, this._map.getZoom());
-        const pixelRadius = radiusMeters / metersPerPixel;
-        ctx.beginPath();
-        ctx.arc(point.x, point.y, pixelRadius, 0, 2 * Math.PI);
-        ctx.fill();
-      });
-      ctx.globalCompositeOperation = 'source-over';
-    }
+    ctx.fillStyle = 'rgba(211, 47, 47, 0.40)';
+    ctx.fillRect(0, 0, size.x, size.y);
+    ctx.globalCompositeOperation = 'destination-out';
+    ctx.fillStyle = 'rgba(0,0,0,1)';
+    superchargers.forEach(sc => {
+      const point = this._map.latLngToContainerPoint([sc.lat, sc.lon]);
+      const radiusMeters = usable * 1609.34;
+      const lat = sc.lat * Math.PI / 180;
+      const metersPerPixel = 156543.03392 * Math.cos(lat) / Math.pow(2, this._map.getZoom());
+      const pixelRadius = radiusMeters / metersPerPixel;
+      ctx.beginPath();
+      ctx.arc(point.x, point.y, pixelRadius, 0, 2 * Math.PI);
+      ctx.fill();
+    });
+    ctx.globalCompositeOperation = 'source-over';
   }
 });
-
 const canvasOverlay = new CanvasOverlay().addTo(map);
 window.canvasOverlay = canvasOverlay;
 
 let coverageLayer = L.layerGroup().addTo(map);
+let tripLayer = L.layerGroup().addTo(map);
 
-// Superchargers
 superchargers.forEach(sc => {
   L.circleMarker([sc.lat, sc.lon], {
-    radius: 4,
+    radius: 3,
     color: (sc.state === 'AK' || sc.state === 'HI') ? '#2e7d32' : '#1a73e8',
-    fillOpacity: 0.9,
+    fillOpacity: 0.85,
     weight: 1
   }).bindPopup(sc.name + (sc.state ? ' ('+sc.state+')' : '')).addTo(map);
 });
 
-// Hard spots
 hardSpots.forEach(h => {
   L.circleMarker([h.lat, h.lon], {
-    radius: 8,
+    radius: 7,
     color: '#b71c1c',
     fillColor: '#b71c1c',
     fillOpacity: 0.9,
     weight: 2
-  }).bindPopup(h.name + ' — difficult/impossible').addTo(map);
+  }).bindPopup(h.name).addTo(map);
 });
+
+function haversine(lat1, lon1, lat2, lon2) {
+  const R = 3958.8;
+  const dLat = (lat2 - lat1) * Math.PI / 180;
+  const dLon = (lon2 - lon1) * Math.PI / 180;
+  const a = Math.sin(dLat/2)**2 + Math.cos(lat1*Math.PI/180) * Math.cos(lat2*Math.PI/180) * Math.sin(dLon/2)**2;
+  return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
+}
 
 function updateVisualization() {
   const model = document.getElementById('modelSelect');
@@ -167,36 +177,196 @@ function updateVisualization() {
   const usable = Math.round(maxRange * pct / 100);
   window.currentUsable = usable;
 
-  const fromPct = 10;
-  const toPct = pct;
-  let minutes = 0;
-  if (toPct > fromPct) {
-    const delta = toPct - fromPct;
-    minutes = Math.round(delta * 0.32);
-    if (toPct > 80) minutes += Math.round((toPct - 80) * 0.7);
-  }
-
-  document.getElementById('rangeInfo').innerHTML = `Usable range: <b>${usable} miles</b> (${pct}% of ~${maxRange} mi)`;
-  document.getElementById('chargeTime').innerHTML = `Est. Supercharger time (10% → ${pct}%): <b>~${minutes} min</b>`;
+  document.getElementById('rangeInfo').innerHTML = `Usable range (shading): <b>${usable} miles</b> (${pct}% of ~${maxRange} mi)`;
 
   coverageLayer.clearLayers();
-
   if (showCircles) {
     superchargers.forEach(sc => {
       L.circle([sc.lat, sc.lon], {
         radius: usable * 1609.34,
         color: '#4caf50',
-        weight: 1.5,
-        opacity: 0.6,
+        weight: 1,
+        opacity: 0.5,
         fillColor: '#4caf50',
-        fillOpacity: 0.05
+        fillOpacity: 0.04
       }).addTo(coverageLayer);
     });
   }
-
-  // Redraw solid red overlay
   if (canvasOverlay.draw) canvasOverlay.draw();
 }
+
+let startPoint = null, endPoint = null;
+let startMarker = null, endMarker = null;
+let settingMode = null;
+
+function clearTrip() {
+  tripLayer.clearLayers();
+  if (startMarker) map.removeLayer(startMarker);
+  if (endMarker) map.removeLayer(endMarker);
+  startPoint = endPoint = null;
+  startMarker = endMarker = null;
+  document.getElementById('tripInfo').innerHTML = 'Trip: set start and end points';
+}
+
+map.on('click', function(e) {
+  if (!settingMode) return;
+  const latlng = e.latlng;
+  if (settingMode === 'start') {
+    startPoint = latlng;
+    if (startMarker) map.removeLayer(startMarker);
+    startMarker = L.circleMarker(latlng, {radius: 9, color: '#2196F3', fillColor: '#2196F3', fillOpacity: 1}).addTo(map).bindPopup('Start');
+  } else if (settingMode === 'end') {
+    endPoint = latlng;
+    if (endMarker) map.removeLayer(endMarker);
+    endMarker = L.circleMarker(latlng, {radius: 9, color: '#FF5722', fillColor: '#FF5722', fillOpacity: 1}).addTo(map).bindPopup('End');
+  }
+  settingMode = null;
+  document.getElementById('tripInfo').innerHTML = `Start: ${startPoint ? startPoint.lat.toFixed(3)+','+startPoint.lng.toFixed(3) : '—'}<br>End: ${endPoint ? endPoint.lat.toFixed(3)+','+endPoint.lng.toFixed(3) : '—'}`;
+});
+
+document.getElementById('setStartBtn').onclick = () => { settingMode = 'start'; document.getElementById('tripInfo').innerHTML = 'Click map to set Start'; };
+document.getElementById('setEndBtn').onclick = () => { settingMode = 'end'; document.getElementById('tripInfo').innerHTML = 'Click map to set End'; };
+document.getElementById('clearTrip').onclick = clearTrip;
+
+async function getRoute(from, to) {
+  const url = `https://router.project-osrm.org/route/v1/driving/${from.lng},${from.lat};${to.lng},${to.lat}?overview=full&geometries=geojson`;
+  const resp = await fetch(url);
+  const data = await resp.json();
+  if (!data.routes || !data.routes[0]) throw new Error('No route');
+  return data.routes[0];
+}
+
+function findNearestSC(lat, lon, maxDist = 100) {
+  let nearest = null, bestD = Infinity;
+  superchargers.forEach(sc => {
+    const d = haversine(lat, lon, sc.lat, sc.lon);
+    if (d < bestD && d <= maxDist) {
+      bestD = d;
+      nearest = sc;
+    }
+  });
+  return nearest ? {sc: nearest, dist: bestD} : null;
+}
+
+function estimateChargeMinutes(fromPct, toPct) {
+  if (toPct <= fromPct) return 0;
+  let mins = Math.round((toPct - fromPct) * 0.33);
+  if (toPct > 80) mins += Math.round((toPct - 80) * 0.65);
+  return Math.max(8, mins);
+}
+
+function formatTime(mins) {
+  const h = Math.floor(mins / 60);
+  const m = Math.round(mins % 60);
+  if (h === 0) return m + ' min';
+  return h + 'h ' + m + 'm';
+}
+
+async function calculateTrip() {
+  if (!startPoint || !endPoint) {
+    alert('Set both start and end points first');
+    return;
+  }
+  const startBattery = parseInt(document.getElementById('startBattery').value) || 80;
+  const model = document.getElementById('modelSelect');
+  const maxRange = parseFloat(model.options[model.selectedIndex].dataset.range);
+  let remaining = maxRange * startBattery / 100;
+
+  document.getElementById('tripInfo').innerHTML = 'Calculating route and charging stops...';
+  tripLayer.clearLayers();
+
+  try {
+    // Direct route for baseline
+    const directRoute = await getRoute({lat: startPoint.lat, lng: startPoint.lng}, {lat: endPoint.lat, lng: endPoint.lng});
+    const directMiles = directRoute.distance / 1609.34;
+    const directDriveMin = directRoute.duration / 60;
+
+    let current = {lat: startPoint.lat, lng: startPoint.lng};
+    let totalMiles = 0;
+    let totalDriveMin = 0;
+    let totalChargeMin = 0;
+    let stops = [];
+    let safety = 0;
+
+    while (safety < 8) {
+      safety++;
+      const route = await getRoute(current, {lat: endPoint.lat, lng: endPoint.lng});
+      const miles = route.distance / 1609.34;
+      const driveMin = route.duration / 60;
+      const coords = route.geometry.coordinates.map(c => [c[1], c[0]]);
+
+      if (miles <= remaining - 15) {
+        totalMiles += miles;
+        totalDriveMin += driveMin;
+        remaining -= miles;
+        L.polyline(coords, {color: '#FF9800', weight: 5, opacity: 0.85}).addTo(tripLayer);
+        break;
+      } else {
+        let bestStop = null;
+        const samples = 12;
+        for (let i = 1; i < samples; i++) {
+          const idx = Math.floor((coords.length - 1) * i / samples);
+          const pt = coords[idx];
+          const scInfo = findNearestSC(pt[0], pt[1], 70);
+          if (scInfo && scInfo.dist < remaining) {
+            bestStop = scInfo;
+            break;
+          }
+        }
+        if (!bestStop) bestStop = findNearestSC(current.lat, current.lng, 120);
+        if (!bestStop) {
+          document.getElementById('tripInfo').innerHTML = 'Cannot find a Supercharger within range to continue.';
+          return;
+        }
+
+        const toSC = await getRoute(current, {lat: bestStop.sc.lat, lng: bestStop.sc.lon});
+        const scCoords = toSC.geometry.coordinates.map(c => [c[1], c[0]]);
+        const scMiles = toSC.distance / 1609.34;
+        const scDriveMin = toSC.duration / 60;
+        totalMiles += scMiles;
+        totalDriveMin += scDriveMin;
+        remaining -= scMiles;
+
+        L.polyline(scCoords, {color: '#FF9800', weight: 5, opacity: 0.85}).addTo(tripLayer);
+        L.circleMarker([bestStop.sc.lat, bestStop.sc.lon], {
+          radius: 8, color: '#FFC107', fillColor: '#FFC107', fillOpacity: 1, weight: 2
+        }).addTo(tripLayer).bindPopup('Charging stop: ' + bestStop.sc.name);
+
+        const arrivePct = Math.max(5, (remaining / maxRange) * 100);
+        const targetPct = 80;
+        const mins = estimateChargeMinutes(arrivePct, targetPct);
+        totalChargeMin += mins;
+        remaining = maxRange * targetPct / 100;
+        stops.push(bestStop.sc.name);
+
+        current = {lat: bestStop.sc.lat, lng: bestStop.sc.lon};
+      }
+    }
+
+    const extraMiles = Math.max(0, totalMiles - directMiles);
+    const totalTimeMin = totalDriveMin + totalChargeMin;
+    const timeAddedForCharging = Math.max(0, totalTimeMin - directDriveMin);  // difference: full trip vs direct driving
+
+    let msg = `<b>Total miles: ${totalMiles.toFixed(0)}</b><br>`;
+    msg += `Miles added for charging: ${extraMiles.toFixed(0)}<br>`;
+    msg += `Estimated driving time: ${formatTime(totalDriveMin)}<br>`;
+    msg += `Estimated charging time: ${formatTime(totalChargeMin)}<br>`;
+    msg += `<b>Total time: ${formatTime(totalTimeMin)}</b><br>`;
+    msg += `<b>Time added for charging: ${formatTime(timeAddedForCharging)}</b><br>`;
+    if (stops.length > 0) {
+      msg += `<br>${stops.length} stop(s): ${stops.join(', ')}`;
+    } else {
+      msg += `<br>No charging needed`;
+    }
+    document.getElementById('tripInfo').innerHTML = msg;
+
+  } catch (err) {
+    console.error(err);
+    document.getElementById('tripInfo').innerHTML = 'Route calculation failed. Try again.';
+  }
+}
+
+document.getElementById('calcTrip').onclick = calculateTrip;
 
 document.getElementById('modelSelect').addEventListener('change', updateVisualization);
 document.getElementById('chargeSelect').addEventListener('change', updateVisualization);
