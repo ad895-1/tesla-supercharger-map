@@ -48,7 +48,7 @@ button { width: 100%; padding: 7px; margin: 3px 0; cursor: pointer; }
   </select>
 
   <div class="toggle">
-    <label><input type="checkbox" id="showCircles" checked> Show green coverage circles</label>
+    <label><input type="checkbox" id="showCircles"> Show green coverage circles</label>
   </div>
 
   <hr>
@@ -60,6 +60,10 @@ button { width: 100%; padding: 7px; margin: 3px 0; cursor: pointer; }
 
   <label>Start Battery %</label>
   <input type="number" id="startBattery" value="80" min="10" max="100">
+
+  <div class="toggle">
+    <label><input type="checkbox" id="roundTrip"> Round trip</label>
+  </div>
 
   <button id="calcTrip">Calculate Route + Charging</button>
 
@@ -168,6 +172,19 @@ function haversine(lat1, lon1, lat2, lon2) {
   return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
 }
 
+function updateChargeOptions() {
+  const model = document.getElementById('modelSelect');
+  const chargeSelect = document.getElementById('chargeSelect');
+  const maxRange = parseFloat(model.options[model.selectedIndex].dataset.range);
+  const currentVal = chargeSelect.value;
+  Array.from(chargeSelect.options).forEach(opt => {
+    const pct = parseInt(opt.value);
+    const miles = Math.round(maxRange * pct / 100);
+    opt.text = `${pct}% (~${miles} mi)`;
+  });
+  chargeSelect.value = currentVal;
+}
+
 function updateVisualization() {
   const model = document.getElementById('modelSelect');
   const charge = document.getElementById('chargeSelect');
@@ -177,6 +194,7 @@ function updateVisualization() {
   const usable = Math.round(maxRange * pct / 100);
   window.currentUsable = usable;
 
+  updateChargeOptions();
   document.getElementById('rangeInfo').innerHTML = `Usable range (shading): <b>${usable} miles</b> (${pct}% of ~${maxRange} mi)`;
 
   coverageLayer.clearLayers();
@@ -236,16 +254,47 @@ async function getRoute(from, to) {
   return data.routes[0];
 }
 
-function findNearestSC(lat, lon, maxDist = 100) {
-  let nearest = null, bestD = Infinity;
-  superchargers.forEach(sc => {
-    const d = haversine(lat, lon, sc.lat, sc.lon);
-    if (d < bestD && d <= maxDist) {
-      bestD = d;
-      nearest = sc;
-    }
-  });
-  return nearest ? {sc: nearest, dist: bestD} : null;
+function findBestSCOnRoute(current, end, remainingRange, routeCoords) {
+  let best = null;
+  let bestScore = Infinity;
+
+  const samples = Math.min(25, routeCoords.length);
+  for (let i = Math.floor(samples * 0.2); i < samples; i++) {
+    const idx = Math.floor((routeCoords.length - 1) * i / samples);
+    const pt = routeCoords[idx];
+    const distAlong = haversine(current.lat, current.lng, pt[0], pt[1]);
+    if (distAlong > remainingRange * 0.9) continue;
+
+    superchargers.forEach(sc => {
+      const distToSC = haversine(pt[0], pt[1], sc.lat, sc.lon);
+      const distFromCurrent = haversine(current.lat, current.lng, sc.lat, sc.lon);
+      if (distFromCurrent > remainingRange - 8 || distToSC > 45) return;
+
+      const distSCToEnd = haversine(sc.lat, sc.lon, end.lat, end.lng);
+      const progress = haversine(current.lat, current.lng, end.lat, end.lng) - distSCToEnd;
+      const score = distFromCurrent + distToSC * 0.4 - progress * 0.35;
+      if (score < bestScore && distFromCurrent < remainingRange) {
+        bestScore = score;
+        best = {sc, dist: distFromCurrent};
+      }
+    });
+  }
+
+  if (!best) {
+    superchargers.forEach(sc => {
+      const d = haversine(current.lat, current.lng, sc.lat, sc.lon);
+      if (d < remainingRange - 5 && d < 110) {
+        const distSCToEnd = haversine(sc.lat, sc.lon, end.lat, end.lng);
+        const progress = haversine(current.lat, current.lng, end.lat, end.lng) - distSCToEnd;
+        const score = d - progress * 0.45;
+        if (score < bestScore) {
+          bestScore = score;
+          best = {sc, dist: d};
+        }
+      }
+    });
+  }
+  return best;
 }
 
 function estimateChargeMinutes(fromPct, toPct) {
@@ -270,84 +319,92 @@ async function calculateTrip() {
   const startBattery = parseInt(document.getElementById('startBattery').value) || 80;
   const model = document.getElementById('modelSelect');
   const maxRange = parseFloat(model.options[model.selectedIndex].dataset.range);
-  let remaining = maxRange * startBattery / 100;
+  const isRoundTrip = document.getElementById('roundTrip').checked;
 
   document.getElementById('tripInfo').innerHTML = 'Calculating route and charging stops...';
   tripLayer.clearLayers();
 
   try {
-    // Direct route for baseline
-    const directRoute = await getRoute({lat: startPoint.lat, lng: startPoint.lng}, {lat: endPoint.lat, lng: endPoint.lng});
-    const directMiles = directRoute.distance / 1609.34;
-    const directDriveMin = directRoute.duration / 60;
+    const legs = [{from: {lat: startPoint.lat, lng: startPoint.lng}, to: {lat: endPoint.lat, lng: endPoint.lng}}];
+    if (isRoundTrip) {
+      legs.push({from: {lat: endPoint.lat, lng: endPoint.lng}, to: {lat: startPoint.lat, lng: startPoint.lng}});
+    }
 
     let current = {lat: startPoint.lat, lng: startPoint.lng};
+    let remaining = maxRange * startBattery / 100;
     let totalMiles = 0;
     let totalDriveMin = 0;
     let totalChargeMin = 0;
     let stops = [];
     let safety = 0;
 
-    while (safety < 8) {
-      safety++;
-      const route = await getRoute(current, {lat: endPoint.lat, lng: endPoint.lng});
-      const miles = route.distance / 1609.34;
-      const driveMin = route.duration / 60;
-      const coords = route.geometry.coordinates.map(c => [c[1], c[0]]);
+    let directMiles = 0;
+    let directDriveMin = 0;
+    for (const leg of legs) {
+      const r = await getRoute(leg.from, leg.to);
+      directMiles += r.distance / 1609.34;
+      directDriveMin += r.duration / 60;
+    }
 
-      if (miles <= remaining - 15) {
-        totalMiles += miles;
-        totalDriveMin += driveMin;
-        remaining -= miles;
-        L.polyline(coords, {color: '#FF9800', weight: 5, opacity: 0.85}).addTo(tripLayer);
-        break;
-      } else {
-        let bestStop = null;
-        const samples = 12;
-        for (let i = 1; i < samples; i++) {
-          const idx = Math.floor((coords.length - 1) * i / samples);
-          const pt = coords[idx];
-          const scInfo = findNearestSC(pt[0], pt[1], 70);
-          if (scInfo && scInfo.dist < remaining) {
-            bestStop = scInfo;
-            break;
+    for (let legIdx = 0; legIdx < legs.length; legIdx++) {
+      const legEnd = legs[legIdx].to;
+      const isLastLeg = legIdx === legs.length - 1;
+
+      while (safety < 12) {
+        safety++;
+        const route = await getRoute(current, legEnd);
+        const miles = route.distance / 1609.34;
+        const driveMin = route.duration / 60;
+        const coords = route.geometry.coordinates.map(c => [c[1], c[0]]);
+
+        if (miles <= remaining - 10) {
+          totalMiles += miles;
+          totalDriveMin += driveMin;
+          remaining -= miles;
+          L.polyline(coords, {color: '#FF9800', weight: 5, opacity: 0.85}).addTo(tripLayer);
+          current = legEnd;
+          break;
+        } else {
+          const bestStop = findBestSCOnRoute(current, legEnd, remaining, coords);
+          if (!bestStop) {
+            document.getElementById('tripInfo').innerHTML = 'Cannot find a Supercharger within range to continue.';
+            return;
           }
+
+          const toSC = await getRoute(current, {lat: bestStop.sc.lat, lng: bestStop.sc.lon});
+          const scCoords = toSC.geometry.coordinates.map(c => [c[1], c[0]]);
+          const scMiles = toSC.distance / 1609.34;
+          const scDriveMin = toSC.duration / 60;
+          totalMiles += scMiles;
+          totalDriveMin += scDriveMin;
+          remaining -= scMiles;
+
+          L.polyline(scCoords, {color: '#FF9800', weight: 5, opacity: 0.85}).addTo(tripLayer);
+          L.circleMarker([bestStop.sc.lat, bestStop.sc.lon], {
+            radius: 8, color: '#FFC107', fillColor: '#FFC107', fillOpacity: 1, weight: 2
+          }).addTo(tripLayer).bindPopup('Charging stop: ' + bestStop.sc.name);
+
+          const arrivePct = Math.max(5, (remaining / maxRange) * 100);
+          let targetPct = 95;
+          if (isLastLeg) {
+            const remainingToEnd = haversine(bestStop.sc.lat, bestStop.sc.lon, legEnd.lat, legEnd.lng);
+            targetPct = Math.min(95, Math.max(60, (remainingToEnd / maxRange) * 100 + 15));
+          }
+          const mins = estimateChargeMinutes(arrivePct, targetPct);
+          totalChargeMin += mins;
+          remaining = maxRange * targetPct / 100;
+          stops.push(bestStop.sc.name);
+
+          current = {lat: bestStop.sc.lat, lng: bestStop.sc.lon};
         }
-        if (!bestStop) bestStop = findNearestSC(current.lat, current.lng, 120);
-        if (!bestStop) {
-          document.getElementById('tripInfo').innerHTML = 'Cannot find a Supercharger within range to continue.';
-          return;
-        }
-
-        const toSC = await getRoute(current, {lat: bestStop.sc.lat, lng: bestStop.sc.lon});
-        const scCoords = toSC.geometry.coordinates.map(c => [c[1], c[0]]);
-        const scMiles = toSC.distance / 1609.34;
-        const scDriveMin = toSC.duration / 60;
-        totalMiles += scMiles;
-        totalDriveMin += scDriveMin;
-        remaining -= scMiles;
-
-        L.polyline(scCoords, {color: '#FF9800', weight: 5, opacity: 0.85}).addTo(tripLayer);
-        L.circleMarker([bestStop.sc.lat, bestStop.sc.lon], {
-          radius: 8, color: '#FFC107', fillColor: '#FFC107', fillOpacity: 1, weight: 2
-        }).addTo(tripLayer).bindPopup('Charging stop: ' + bestStop.sc.name);
-
-        const arrivePct = Math.max(5, (remaining / maxRange) * 100);
-        const targetPct = 80;
-        const mins = estimateChargeMinutes(arrivePct, targetPct);
-        totalChargeMin += mins;
-        remaining = maxRange * targetPct / 100;
-        stops.push(bestStop.sc.name);
-
-        current = {lat: bestStop.sc.lat, lng: bestStop.sc.lon};
       }
     }
 
     const extraMiles = Math.max(0, totalMiles - directMiles);
     const totalTimeMin = totalDriveMin + totalChargeMin;
-    const timeAddedForCharging = Math.max(0, totalTimeMin - directDriveMin);  // difference: full trip vs direct driving
+    const timeAddedForCharging = Math.max(0, totalTimeMin - directDriveMin);
 
-    let msg = `<b>Total miles: ${totalMiles.toFixed(0)}</b><br>`;
+    let msg = `<b>Total miles: ${totalMiles.toFixed(0)}</b>${isRoundTrip ? ' (round trip)' : ''}<br>`;
     msg += `Miles added for charging: ${extraMiles.toFixed(0)}<br>`;
     msg += `Estimated driving time: ${formatTime(totalDriveMin)}<br>`;
     msg += `Estimated charging time: ${formatTime(totalChargeMin)}<br>`;
