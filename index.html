@@ -11,13 +11,15 @@ body { margin:0; font-family: system-ui, Arial, sans-serif; }
 #controls {
   position: absolute; top: 12px; right: 12px; z-index: 1000;
   background: white; padding: 12px 16px; border-radius: 8px;
-  box-shadow: 0 2px 12px rgba(0,0,0,0.25); font-size: 13px; max-width: 360px; max-height: 92vh; overflow-y: auto;
+  box-shadow: 0 2px 12px rgba(0,0,0,0.25); font-size: 13px; max-width: 380px; max-height: 92vh; overflow-y: auto;
 }
 #controls select, #controls input { width: 100%; margin: 4px 0 8px 0; padding: 5px; box-sizing: border-box; }
 #rangeInfo, #tripInfo { font-weight: bold; margin-top: 6px; line-height: 1.45; }
 .legend { margin-top: 10px; font-size: 11px; color: #333; }
 .toggle { margin: 6px 0; }
 button { width: 100%; padding: 7px; margin: 3px 0; cursor: pointer; }
+.leg { margin: 8px 0; padding: 6px 8px; background: #f5f5f5; border-left: 3px solid #FF9800; border-radius: 4px; font-size: 12px; }
+.leg-stop { border-left-color: #FFC107; }
 </style>
 </head>
 <body>
@@ -60,6 +62,18 @@ button { width: 100%; padding: 7px; margin: 3px 0; cursor: pointer; }
 
   <label>Start Battery %</label>
   <input type="number" id="startBattery" value="80" min="10" max="100">
+
+  <label>Desired Charge % at End of Trip</label>
+  <select id="endBattery">
+    <option value="10">10%</option>
+    <option value="20">20%</option>
+    <option value="30" selected>30%</option>
+    <option value="40">40%</option>
+    <option value="50">50%</option>
+    <option value="60">60%</option>
+    <option value="70">70%</option>
+    <option value="80">80%</option>
+  </select>
 
   <div class="toggle">
     <label><input type="checkbox" id="roundTrip"> Round trip</label>
@@ -183,6 +197,16 @@ function updateChargeOptions() {
     opt.text = `${pct}% (~${miles} mi)`;
   });
   chargeSelect.value = currentVal;
+
+  // Also update end battery dropdown labels
+  const endSelect = document.getElementById('endBattery');
+  const endVal = endSelect.value;
+  Array.from(endSelect.options).forEach(opt => {
+    const pct = parseInt(opt.value);
+    const miles = Math.round(maxRange * pct / 100);
+    opt.text = `${pct}% (~${miles} mi)`;
+  });
+  endSelect.value = endVal;
 }
 
 function updateVisualization() {
@@ -317,6 +341,7 @@ async function calculateTrip() {
     return;
   }
   const startBattery = parseInt(document.getElementById('startBattery').value) || 80;
+  const desiredEndPct = parseInt(document.getElementById('endBattery').value) || 30;
   const model = document.getElementById('modelSelect');
   const maxRange = parseFloat(model.options[model.selectedIndex].dataset.range);
   const isRoundTrip = document.getElementById('roundTrip').checked;
@@ -325,9 +350,9 @@ async function calculateTrip() {
   tripLayer.clearLayers();
 
   try {
-    const legs = [{from: {lat: startPoint.lat, lng: startPoint.lng}, to: {lat: endPoint.lat, lng: endPoint.lng}}];
+    const legs = [{from: {lat: startPoint.lat, lng: startPoint.lng}, to: {lat: endPoint.lat, lng: endPoint.lng}, label: 'Start → End'}];
     if (isRoundTrip) {
-      legs.push({from: {lat: endPoint.lat, lng: endPoint.lng}, to: {lat: startPoint.lat, lng: startPoint.lng}});
+      legs.push({from: {lat: endPoint.lat, lng: endPoint.lng}, to: {lat: startPoint.lat, lng: startPoint.lng}, label: 'End → Start (return)'});
     }
 
     let current = {lat: startPoint.lat, lng: startPoint.lng};
@@ -337,6 +362,12 @@ async function calculateTrip() {
     let totalChargeMin = 0;
     let stops = [];
     let safety = 0;
+    let legDescriptions = [];
+
+    legDescriptions.push({
+      type: 'start',
+      text: `<b>Start</b><br>Charge: ${startBattery}% (~${Math.round(remaining)} mi)`
+    });
 
     let directMiles = 0;
     let directDriveMin = 0;
@@ -349,6 +380,7 @@ async function calculateTrip() {
     for (let legIdx = 0; legIdx < legs.length; legIdx++) {
       const legEnd = legs[legIdx].to;
       const isLastLeg = legIdx === legs.length - 1;
+      const legLabel = legs[legIdx].label;
 
       while (safety < 12) {
         safety++;
@@ -362,6 +394,10 @@ async function calculateTrip() {
           totalDriveMin += driveMin;
           remaining -= miles;
           L.polyline(coords, {color: '#FF9800', weight: 5, opacity: 0.85}).addTo(tripLayer);
+          legDescriptions.push({
+            type: 'drive',
+            text: `<b>Drive ${miles.toFixed(0)} mi</b> (${formatTime(driveMin)})<br>Arrive with ~${Math.max(0, Math.round(remaining))} mi left`
+          });
           current = legEnd;
           break;
         } else {
@@ -387,13 +423,24 @@ async function calculateTrip() {
           const arrivePct = Math.max(5, (remaining / maxRange) * 100);
           let targetPct = 95;
           if (isLastLeg) {
+            // Only charge enough for remaining distance + 15% buffer, and meet desired end %
             const remainingToEnd = haversine(bestStop.sc.lat, bestStop.sc.lon, legEnd.lat, legEnd.lng);
-            targetPct = Math.min(95, Math.max(60, (remainingToEnd / maxRange) * 100 + 15));
+            const neededPct = (remainingToEnd / maxRange) * 100 + 15;
+            targetPct = Math.min(95, Math.max(desiredEndPct, neededPct));
           }
           const mins = estimateChargeMinutes(arrivePct, targetPct);
           totalChargeMin += mins;
           remaining = maxRange * targetPct / 100;
           stops.push(bestStop.sc.name);
+
+          legDescriptions.push({
+            type: 'drive',
+            text: `<b>Drive ${scMiles.toFixed(0)} mi</b> to charger (${formatTime(scDriveMin)})<br>Arrive at ${Math.round(arrivePct)}%`
+          });
+          legDescriptions.push({
+            type: 'charge',
+            text: `<b>Charge at ${bestStop.sc.name}</b><br>${Math.round(arrivePct)}% → ${Math.round(targetPct)}% (~${Math.round(maxRange * targetPct / 100)} mi)<br>Charge time: ${formatTime(mins)}`
+          });
 
           current = {lat: bestStop.sc.lat, lng: bestStop.sc.lon};
         }
@@ -410,11 +457,17 @@ async function calculateTrip() {
     msg += `Estimated charging time: ${formatTime(totalChargeMin)}<br>`;
     msg += `<b>Total time: ${formatTime(totalTimeMin)}</b><br>`;
     msg += `<b>Time added for charging: ${formatTime(timeAddedForCharging)}</b><br>`;
-    if (stops.length > 0) {
-      msg += `<br>${stops.length} stop(s): ${stops.join(', ')}`;
-    } else {
-      msg += `<br>No charging needed`;
-    }
+    msg += `Desired end charge: ${desiredEndPct}%<br><br>`;
+
+    msg += '<b>Trip Breakdown</b><br>';
+    legDescriptions.forEach((leg, i) => {
+      const cls = leg.type === 'charge' ? 'leg leg-stop' : 'leg';
+      msg += `<div class="${cls}">${leg.text}</div>`;
+      if (i < legDescriptions.length - 1) msg += '<div style="text-align:center; color:#888; font-size:16px;">↓</div>';
+    });
+
+    if (stops.length === 0) msg += '<div class="leg">No charging needed</div>';
+
     document.getElementById('tripInfo').innerHTML = msg;
 
   } catch (err) {
