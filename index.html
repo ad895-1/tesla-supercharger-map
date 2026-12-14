@@ -52,6 +52,12 @@ button { width: 100%; padding: 7px; margin: 3px 0; cursor: pointer; }
   <div class="toggle">
     <label><input type="checkbox" id="showCircles"> Show green coverage circles</label>
   </div>
+  <div class="toggle">
+    <label><input type="checkbox" id="showOtherChargers"> Show non-Tesla DC Fast Chargers (purple)</label>
+  </div>
+  <div id="otherStatus" style="font-size:11px; color:#666; margin-top:-4px; margin-bottom:6px;"></div>
+
+  <div id="rangeInfo">Usable range: ...</div>
 
   <hr>
   <b>Trip Planner</b><br>
@@ -81,13 +87,13 @@ button { width: 100%; padding: 7px; margin: 3px 0; cursor: pointer; }
 
   <button id="calcTrip">Calculate Route + Charging</button>
 
-  <div id="rangeInfo">Usable range: ...</div>
   <div id="tripInfo">Trip: set start and end points</div>
 
   <div class="legend">
     <span style="color:#d32f2f">■</span> Solid red = outside Supercharger range<br>
     <span style="color:#4caf50">○</span> Green = reachable (toggleable)<br>
     <span style="color:#1a73e8">●</span> Superchargers<br>
+    <span style="color:#7B1FA2">●</span> Non-Tesla DC Fast (≥100 kW)<br>
     Orange line = full route via charging stops. Yellow = charging stops.
   </div>
 </div>
@@ -168,6 +174,66 @@ superchargers.forEach(sc => {
   }).bindPopup(sc.name + (sc.state ? ' ('+sc.state+')' : '')).addTo(map);
 });
 
+// Non-Tesla DC Fast Chargers layer
+let otherChargersLayer = L.layerGroup();
+let otherChargersLoaded = false;
+let otherChargersLoading = false;
+
+async function loadOtherChargers() {
+  if (otherChargersLoaded || otherChargersLoading) return;
+  otherChargersLoading = true;
+  const statusEl = document.getElementById('otherStatus');
+  if (statusEl) statusEl.textContent = 'Loading non-Tesla DC fast chargers...';
+  try {
+    const res = await fetch('https://chargingnear.me/data/us-nevi-station-check.json');
+    if (!res.ok) throw new Error('Failed to fetch');
+    const data = await res.json();
+    const rows = data.rows || [];
+    let count = 0;
+    rows.forEach(r => {
+      if (r.network_type !== 'non-Tesla') return;
+      const kw = r.max_kw_any_plug || 0;
+      if (kw < 100) return; // similar to Superchargers (high power)
+      const lat = r.latitude;
+      const lon = r.longitude;
+      if (!lat || !lon) return;
+      const name = r.station_name || 'DC Fast';
+      const network = r.network || 'Unknown';
+      const ports = r.dc_fast_ports || '?';
+      L.circleMarker([lat, lon], {
+        radius: 2.5,
+        color: '#7B1FA2',
+        fillColor: '#7B1FA2',
+        fillOpacity: 0.8,
+        weight: 1
+      }).bindPopup(`<b>${name}</b><br>${network}<br>${ports} DC ports · up to ${kw} kW`).addTo(otherChargersLayer);
+      count++;
+    });
+    otherChargersLoaded = true;
+    if (statusEl) statusEl.textContent = `Loaded ${count} non-Tesla ≥100 kW DC fast chargers`;
+    if (document.getElementById('showOtherChargers').checked) {
+      otherChargersLayer.addTo(map);
+    }
+  } catch (e) {
+    console.error(e);
+    if (statusEl) statusEl.textContent = 'Failed to load other chargers (check network)';
+  }
+  otherChargersLoading = false;
+}
+
+document.getElementById('showOtherChargers').addEventListener('change', function() {
+  if (this.checked) {
+    if (!otherChargersLoaded) {
+      loadOtherChargers();
+    } else {
+      otherChargersLayer.addTo(map);
+    }
+  } else {
+    map.removeLayer(otherChargersLayer);
+  }
+});
+
+
 hardSpots.forEach(h => {
   L.circleMarker([h.lat, h.lon], {
     radius: 7,
@@ -198,7 +264,6 @@ function updateChargeOptions() {
   });
   chargeSelect.value = currentVal;
 
-  // Also update end battery dropdown labels
   const endSelect = document.getElementById('endBattery');
   const endVal = endSelect.value;
   Array.from(endSelect.options).forEach(opt => {
@@ -380,7 +445,6 @@ async function calculateTrip() {
     for (let legIdx = 0; legIdx < legs.length; legIdx++) {
       const legEnd = legs[legIdx].to;
       const isLastLeg = legIdx === legs.length - 1;
-      const legLabel = legs[legIdx].label;
 
       while (safety < 12) {
         safety++;
@@ -423,7 +487,6 @@ async function calculateTrip() {
           const arrivePct = Math.max(5, (remaining / maxRange) * 100);
           let targetPct = 95;
           if (isLastLeg) {
-            // Only charge enough for remaining distance + 15% buffer, and meet desired end %
             const remainingToEnd = haversine(bestStop.sc.lat, bestStop.sc.lon, legEnd.lat, legEnd.lng);
             const neededPct = (remainingToEnd / maxRange) * 100 + 15;
             targetPct = Math.min(95, Math.max(desiredEndPct, neededPct));
