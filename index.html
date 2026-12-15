@@ -39,7 +39,7 @@ button { width: 100%; padding: 7px; margin: 3px 0; cursor: pointer; }
     <option value="cybertruck" data-range="280">Cybertruck AWD (~280 mi)</option>
   </select>
 
-  <label><b>Charge Percentage (for shading)</b></label>
+  <label><b>No Supercharger within:</b></label>
   <select id="chargeSelect">
     <option value="100">100%</option>
     <option value="90">90%</option>
@@ -93,7 +93,7 @@ button { width: 100%; padding: 7px; margin: 3px 0; cursor: pointer; }
   <div id="tripInfo">Trip: set start and end points</div>
 
   <div class="legend">
-    <span style="color:#d32f2f">■</span> Solid red = outside Supercharger range<br>
+    <span style="color:#d32f2f">■</span> Solid red = no Supercharger within selected distance<br>
     <span style="color:#4caf50">○</span> Green = reachable (toggleable)<br>
     <span style="color:#1a73e8">●</span> Superchargers<br>
     <span style="color:#7B1FA2">●</span> Non-Tesla DC Fast (≥100 kW)<br>
@@ -310,7 +310,7 @@ function updateChargeOptions() {
   Array.from(chargeSelect.options).forEach(opt => {
     const pct = parseInt(opt.value);
     const miles = Math.round(maxRange * pct / 100);
-    opt.text = `${pct}% (~${miles} mi)`;
+    opt.text = `${miles} mi (${pct}% charge)`;
   });
   chargeSelect.value = currentVal;
 
@@ -334,7 +334,11 @@ function updateVisualization() {
   window.currentUsable = usable;
 
   updateChargeOptions();
-  document.getElementById('rangeInfo').innerHTML = `Usable range (shading): <b>${usable} miles</b> (${pct}% of ~${maxRange} mi)`;
+  const hours = usable / 65;
+  const hrs = Math.floor(hours);
+  const mins = Math.round((hours - hrs) * 60);
+  const timeStr = hrs > 0 ? `${hrs}h ${mins}m` : `${mins} min`;
+  document.getElementById('rangeInfo').innerHTML = `Red areas have <b>no Supercharger within ${usable} miles</b><br>Est. drive time to nearest SC: ~${timeStr} (at 65 mph)`;
 
   coverageLayer.clearLayers();
   if (showCircles) {
